@@ -102,16 +102,31 @@ async function gh(ruta, opts = {}) {
   return r.json();
 }
 
-// Reduce a 2560 px de lado mayor (respeta orientación) → ~1 MB por foto
+// Reduce a 2560 px de lado mayor (respeta orientación) → ~1 MB por foto.
+// Si el navegador no puede abrirla (p. ej. HEIC), se sube el archivo original tal cual.
+const aB64 = (blob) => new Promise((r, e) => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(',')[1]); fr.onerror = () => e(fr.error); fr.readAsDataURL(blob); });
+async function decodificar(file) {
+  try { return await createImageBitmap(file, {imageOrientation: 'from-image'}); } catch (_) {}
+  const u = URL.createObjectURL(file);                       // segundo intento con <img>
+  try { const img = new Image(); img.src = u; await img.decode(); return img; }
+  finally { setTimeout(() => URL.revokeObjectURL(u), 1000); }
+}
 async function preparar(file) {
-  const bmp = await createImageBitmap(file, {imageOrientation: 'from-image'});
-  const k = Math.min(1, 2560 / Math.max(bmp.width, bmp.height));
-  const cv = document.createElement('canvas');
-  cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
-  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
-  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.92));
-  const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(',')[1]); fr.readAsDataURL(blob); });
-  return {b64, url: URL.createObjectURL(blob)};
+  try {
+    const bmp = await decodificar(file);
+    const W = bmp.width || bmp.naturalWidth, H = bmp.height || bmp.naturalHeight;
+    const k = Math.min(1, 2560 / Math.max(W, H));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(W * k); cv.height = Math.round(H * k);
+    cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.92));
+    return {b64: await aB64(blob), url: URL.createObjectURL(blob), ext: 'jpg'};
+  } catch (_) {
+    const ext = ((file.name || '').match(/\.(\w+)$/) || [, (file.type.split('/')[1] || 'jpg')])[1].toLowerCase();
+    if (!file.size) throw new Error(`${file.name || 'Una foto'} llegó vacía; vuelve a compartirla`);
+    if (file.size > 40 * 1048576) throw new Error(`${file.name}: demasiado grande (${(file.size / 1048576).toFixed(0)} MB)`);
+    return {b64: await aB64(file), url: '', ext: ext === 'jpeg' ? 'jpg' : ext};
+  }
 }
 
 // ---------- subida: todas las fotos en un único commit ----------
@@ -132,12 +147,12 @@ async function subir(files) {
     const entradas = [];
     for (let i = 0; i < files.length; i++) {
       estado(`Subiendo foto ${i+1} de ${files.length}…`);
-      const {b64, url} = await preparar(files[i]);
-      const img = document.createElement('img'); img.src = url; $('miniaturas').appendChild(img);
+      const {b64, url, ext} = await preparar(files[i]);
+      const img = document.createElement('img'); if (url) img.src = url; else img.alt = ext.toUpperCase(); $('miniaturas').appendChild(img);
       const blob = await gh('/git/blobs', {method: 'POST', body: JSON.stringify({content: b64, encoding: 'base64'})});
-      let nombre = (files[i].name || `foto_${Date.now()}_${i}`).replace(/\.[^.]+$/, '').replace(/[^\w.-]/g, '_') + '.jpg';
+      let nombre = (files[i].name || `foto_${Date.now()}_${i}`).replace(/\.[^.]+$/, '').replace(/[^\w.-]/g, '_') + '.' + ext;
       let ruta = `${carpeta}/${nombre}`, n = 1;
-      while (existentes.has(ruta)) ruta = `${carpeta}/${nombre.replace(/\.jpg$/, '')}_${n++}.jpg`;
+      while (existentes.has(ruta)) ruta = `${carpeta}/${nombre.replace(/\.\w+$/, '')}_${n++}.${ext}`;
       existentes.add(ruta);
       entradas.push({path: ruta, mode: '100644', type: 'blob', sha: blob.sha});
       barra.value = i + 2;
