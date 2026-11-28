@@ -50,7 +50,11 @@
 </div>
 <style>
   .vid { display:flex; gap:8px; align-items:center; padding:10px 0; border-top:1px solid #2c2340; }
-  .vid span { flex:1; } .vid button { width:auto; margin:0; padding:10px 12px; font-size:.9rem; }
+  .vid span { flex:1; }
+  .mini-vid { width:96px; height:54px; border-radius:8px; background:#2c2340 center/cover; display:flex; align-items:center; justify-content:center;
+    font-size:1.3rem; color:#fff; text-shadow:0 0 6px #000; cursor:pointer; flex-shrink:0; }
+  .visor { position:fixed; inset:0; background:rgba(0,0,0,.95); display:flex; flex-direction:column; justify-content:center; padding:16px; z-index:10; }
+  .visor video { width:100%; max-height:80vh; border-radius:10px; background:#000; } .vid button { width:auto; margin:0; padding:10px 12px; font-size:.9rem; }
 </style>
 
 <details class="card" id="ajustes">
@@ -180,27 +184,53 @@ async function pendientes() {
 })();
 
 // ---------- vídeos renderizados: compartir a Facebook o guardar ----------
-async function descargarVideo(ruta) {
+async function descargar(ruta, tipo) {
   const c = cfg();
   const r = await fetch(`https://api.github.com/repos/${c.owner}/${c.repo}/contents/${ruta}?ref=${c.rama}`,
     {headers: {Authorization: `Bearer ${c.token}`, Accept: 'application/vnd.github.raw+json'}});
   if (!r.ok) throw new Error(`GitHub ${r.status}`);
-  return new File([await r.blob()], ruta.split('/').pop(), {type: 'video/mp4'});
+  return new Blob([await r.blob()], {type: tipo});
+}
+const cacheVideos = new Map();
+function reproducir(file) {
+  const capa = document.createElement('div'); capa.className = 'visor';
+  capa.innerHTML = `<video controls autoplay playsinline></video><button class="sec">✕ Cerrar</button>`;
+  const v = capa.querySelector('video'), u = URL.createObjectURL(file); v.src = u;
+  capa.querySelector('button').onclick = () => { v.pause(); URL.revokeObjectURL(u); capa.remove(); };
+  document.body.appendChild(capa);
+}
+async function descargarVideo(ruta) {
+  if (cacheVideos.has(ruta)) return cacheVideos.get(ruta);
+  const c = cfg();
+  const r = await fetch(`https://api.github.com/repos/${c.owner}/${c.repo}/contents/${ruta}?ref=${c.rama}`,
+    {headers: {Authorization: `Bearer ${c.token}`, Accept: 'application/vnd.github.raw+json'}});
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+  const file = new File([await r.blob()], ruta.split('/').pop(), {type: 'video/mp4'});
+  cacheVideos.set(ruta, file); return file;
 }
 async function listarVideos() {
   const c = cfg(), cont = $('videos');
   if (!c.token) { cont.textContent = 'Rellena los ajustes para ver tus vídeos.'; return; }
   try {
-    const items = (await gh(`/contents/renderizados?ref=${c.rama}`)).filter(f => f.name.endsWith('.mp4'))
+    const todos = await gh(`/contents/renderizados?ref=${c.rama}`);
+    const miniaturas = new Map(todos.filter(f => f.name.endsWith('.jpg')).map(f => [f.name.replace(/\.jpg$/, ''), f.path]));
+    const items = todos.filter(f => f.name.endsWith('.mp4'))
       .sort((a, b) => b.name.localeCompare(a.name));
     if (!items.length) { cont.textContent = 'Todavía no hay vídeos.'; return; }
     cont.innerHTML = '';
     for (const f of items) {
       const fila = document.createElement('div'); fila.className = 'vid';
       const fecha = (f.name.match(/\d{4}-\d{2}-\d{2}/) || [f.name])[0];
-      fila.innerHTML = `<span>${fecha}<br><small style="color:var(--mut)">${(f.size / 1048576).toFixed(1)} MB</small></span>
+      fila.innerHTML = `<div class="mini-vid">▶</div><span>${fecha}<br><small style="color:var(--mut)">${(f.size / 1048576).toFixed(1)} MB</small></span>
         <button class="comp">Compartir</button><button class="sec guar">Guardar</button>`;
-      const btnC = fila.querySelector('.comp'), btnG = fila.querySelector('.guar');
+      const btnC = fila.querySelector('.comp'), btnG = fila.querySelector('.guar'), mini = fila.querySelector('.mini-vid');
+      const rutaMini = miniaturas.get(f.name.replace(/\.mp4$/, ''));
+      if (rutaMini) descargar(rutaMini, 'image/jpeg').then(b => { mini.style.backgroundImage = `url(${URL.createObjectURL(b)})`; }).catch(() => {});
+      mini.onclick = async () => {
+        mini.textContent = '⏳';
+        try { reproducir(await descargarVideo(f.path)); } catch (e) { alert('Error: ' + e.message); }
+        mini.textContent = '▶';
+      };
       btnC.onclick = async () => {
         btnC.textContent = '⏳';
         try {
