@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fotos del día</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0e0b16">
+<link rel="icon" href="icono-192.png">
+<style>
+  :root { --bg:#0e0b16; --card:#1a1526; --txt:#f2ecff; --mut:#a89cc4; --acc:#ff9d4d; --ok:#5fe0a0; --err:#ff6b7f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--txt); padding:20px 16px 40px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  p.sub { color:var(--mut); margin:0 0 20px; font-size:.95rem; }
+  .card { background:var(--card); border-radius:16px; padding:18px; margin-bottom:16px; }
+  label { display:block; font-size:.85rem; color:var(--mut); margin:12px 0 4px; }
+  input { width:100%; padding:12px; border-radius:10px; border:1px solid #352b4d; background:#120e1c; color:var(--txt); font-size:1rem; }
+  button { width:100%; padding:14px; border:0; border-radius:12px; background:var(--acc); color:#1a0d00; font-weight:700; font-size:1rem; margin-top:14px; }
+  button.sec { background:#2c2340; color:var(--txt); }
+  #estado { font-size:1.05rem; line-height:1.5; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+  .grande { font-size:3rem; text-align:center; margin:6px 0; }
+  progress { width:100%; height:14px; accent-color:var(--acc); }
+  .mini { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
+  .mini img { width:56px; height:56px; object-fit:cover; border-radius:8px; }
+  .oculto { display:none; }
+</style>
+</head>
+<body>
+<h1>📷 Fotos del día</h1>
+<p class="sub">Comparte fotos desde la galería → se suben a la carpeta de hoy en GitHub.</p>
+
+<div id="subida" class="card oculto">
+  <div id="estado">Preparando…</div>
+  <progress id="barra" value="0" max="1" class="oculto"></progress>
+  <div id="miniaturas" class="mini"></div>
+</div>
+
+<div class="card">
+  <button id="elegir" class="sec">Elegir fotos manualmente</button>
+  <input id="selector" type="file" accept="image/*" multiple class="oculto">
+</div>
+
+<details class="card" id="ajustes">
+  <summary>⚙️ Ajustes de GitHub</summary>
+  <label>Usuario de GitHub</label><input id="owner" autocomplete="off">
+  <label>Repositorio</label><input id="repo" placeholder="videos-diarios" autocomplete="off">
+  <label>Rama</label><input id="rama" placeholder="main" autocomplete="off">
+  <label>Carpeta base</label><input id="base" placeholder="fotos" autocomplete="off">
+  <label>Token (fine-grained, solo este repo, permiso Contents: read/write)</label><input id="token" type="password" autocomplete="off">
+  <label>Borrar carpetas con más de (días)</label><input id="dias" type="number" placeholder="7">
+  <button id="guardar">Guardar ajustes</button>
+  <div id="guardado" class="ok oculto" style="margin-top:10px">✔ Guardado</div>
+</details>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const CAMPOS = ['owner','repo','rama','base','token','dias'];
+const DEF = {rama:'main', base:'fotos', dias:'7', repo:'videos-diarios'};
+const cfg = () => Object.fromEntries(CAMPOS.map(k => [k, localStorage.getItem('cfg_'+k) || DEF[k] || '']));
+
+CAMPOS.forEach(k => $(k).value = cfg()[k]);
+$('guardar').onclick = () => {
+  CAMPOS.forEach(k => localStorage.setItem('cfg_'+k, $(k).value.trim()));
+  $('guardado').classList.remove('oculto');
+  setTimeout(() => $('guardado').classList.add('oculto'), 2000);
+};
+if (!cfg().token || !cfg().owner) $('ajustes').open = true;
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+
+// ---------- utilidades ----------
+const hoy = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+};
+const estado = (html, cls='') => { $('estado').className = cls; $('estado').innerHTML = html; };
+
+async function gh(ruta, opts = {}) {
+  const c = cfg();
+  const r = await fetch(`https://api.github.com/repos/${c.owner}/${c.repo}${ruta}`, {
+    ...opts,
+    headers: {Authorization: `Bearer ${c.token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json'},
+  });
+  if (!r.ok) throw new Error(`GitHub ${r.status}: ${(await r.text()).slice(0,200)}`);
+  return r.json();
+}
+
+// Reduce a 2560 px de lado mayor (respeta orientación) → ~1 MB por foto
+async function preparar(file) {
+  const bmp = await createImageBitmap(file, {imageOrientation: 'from-image'});
+  const k = Math.min(1, 2560 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.92));
+  const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result.split(',')[1]); fr.readAsDataURL(blob); });
+  return {b64, url: URL.createObjectURL(blob)};
+}
+
+// ---------- subida: todas las fotos en un único commit ----------
+async function subir(files) {
+  const c = cfg();
+  if (!c.token || !c.owner || !c.repo) { $('ajustes').open = true; alert('Primero rellena los ajustes de GitHub.'); return; }
+  $('subida').classList.remove('oculto');
+  $('miniaturas').innerHTML = '';
+  const barra = $('barra'); barra.classList.remove('oculto'); barra.max = files.length + 2; barra.value = 0;
+  const carpeta = `${c.base}/${hoy()}`;
+  try {
+    const ref = await gh(`/git/ref/heads/${c.rama}`);
+    const commit = await gh(`/git/commits/${ref.object.sha}`);
+    const arbol = await gh(`/git/trees/${commit.tree.sha}?recursive=1`);
+    const existentes = new Set(arbol.tree.map(t => t.path));
+    barra.value = 1;
+
+    const entradas = [];
+    for (let i = 0; i < files.length; i++) {
+      estado(`Subiendo foto ${i+1} de ${files.length}…`);
+      const {b64, url} = await preparar(files[i]);
+      const img = document.createElement('img'); img.src = url; $('miniaturas').appendChild(img);
+      const blob = await gh('/git/blobs', {method: 'POST', body: JSON.stringify({content: b64, encoding: 'base64'})});
+      let nombre = (files[i].name || `foto_${Date.now()}_${i}`).replace(/\.[^.]+$/, '').replace(/[^\w.-]/g, '_') + '.jpg';
+      let ruta = `${carpeta}/${nombre}`, n = 1;
+      while (existentes.has(ruta)) ruta = `${carpeta}/${nombre.replace(/\.jpg$/, '')}_${n++}.jpg`;
+      existentes.add(ruta);
+      entradas.push({path: ruta, mode: '100644', type: 'blob', sha: blob.sha});
+      barra.value = i + 2;
+    }
+
+    // Carpetas de más de N días → se borran en el mismo commit
+    const limite = new Date(); limite.setDate(limite.getDate() - (parseInt(c.dias) || 7));
+    const borradas = new Set();
+    for (const t of arbol.tree) {
+      const m = t.type === 'blob' && t.path.match(new RegExp(`^${c.base}/(\\d{4}-\\d{2}-\\d{2})/`));
+      if (m && new Date(m[1] + 'T12:00:00') < limite) {
+        entradas.push({path: t.path, mode: '100644', type: 'blob', sha: null});
+        borradas.add(m[1]);
+      }
+    }
+
+    estado('Guardando en GitHub…');
+    const nuevoArbol = await gh('/git/trees', {method: 'POST', body: JSON.stringify({base_tree: commit.tree.sha, tree: entradas})});
+    const msg = `Fotos ${hoy()} (+${files.length})` + (borradas.size ? ` · borradas ${[...borradas].join(', ')}` : '');
+    const nuevo = await gh('/git/commits', {method: 'POST', body: JSON.stringify({message: msg, tree: nuevoArbol.sha, parents: [ref.object.sha]})});
+    await gh(`/git/refs/heads/${c.rama}`, {method: 'PATCH', body: JSON.stringify({sha: nuevo.sha})});
+    barra.value = barra.max;
+    estado(`<div class="grande">✅</div><b>${files.length} foto${files.length>1?'s':''} subida${files.length>1?'s':''}</b> a <code>${carpeta}</code>` +
+      (borradas.size ? `<br><span style="color:var(--mut)">Carpetas antiguas borradas: ${borradas.size}</span>` : ''), 'ok');
+    if (navigator.vibrate) navigator.vibrate(80);
+  } catch (e) {
+    estado(`<div class="grande">⚠️</div>No se han podido subir.<br><small>${e.message}</small><br>Vuelve a compartirlas; no se ha guardado nada a medias.`, 'err');
+  }
+}
+
+// ---------- fotos llegadas por "Compartir" ----------
+async function pendientes() {
+  const db = await new Promise((res, rej) => { const r = indexedDB.open('subir-fotos', 1); r.onupgradeneeded = () => r.result.createObjectStore('pendientes', {autoIncrement: true}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  const items = await new Promise(res => { const q = db.transaction('pendientes').objectStore('pendientes').getAll(); q.onsuccess = () => res(q.result); });
+  await new Promise(res => { const tx = db.transaction('pendientes', 'readwrite'); tx.objectStore('pendientes').clear(); tx.oncomplete = res; });
+  return items.map(i => new File([i.datos], i.nombre, {type: i.tipo}));
+}
+(async () => {
+  if (new URLSearchParams(location.search).has('compartido')) {
+    history.replaceState(null, '', './');
+    const files = await pendientes();
+    if (files.length) subir(files);
+  }
+})();
+
+$('elegir').onclick = () => $('selector').click();
+$('selector').onchange = (e) => { if (e.target.files.length) subir([...e.target.files]); };
+</script>
+</body>
+</html>
