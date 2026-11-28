@@ -42,6 +42,17 @@
   <input id="selector" type="file" accept="image/*" multiple class="oculto">
 </div>
 
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <b>🎬 Vídeos listos</b><button id="recargar" class="sec" style="width:auto;margin:0;padding:8px 12px">↻</button>
+  </div>
+  <div id="videos" style="margin-top:10px;color:var(--mut)">Cargando…</div>
+</div>
+<style>
+  .vid { display:flex; gap:8px; align-items:center; padding:10px 0; border-top:1px solid #2c2340; }
+  .vid span { flex:1; } .vid button { width:auto; margin:0; padding:10px 12px; font-size:.9rem; }
+</style>
+
 <details class="card" id="ajustes">
   <summary>⚙️ Ajustes de GitHub</summary>
   <label>Usuario de GitHub</label><input id="owner" autocomplete="off">
@@ -167,6 +178,54 @@ async function pendientes() {
     if (files.length) subir(files);
   }
 })();
+
+// ---------- vídeos renderizados: compartir a Facebook o guardar ----------
+async function descargarVideo(ruta) {
+  const c = cfg();
+  const r = await fetch(`https://api.github.com/repos/${c.owner}/${c.repo}/contents/${ruta}?ref=${c.rama}`,
+    {headers: {Authorization: `Bearer ${c.token}`, Accept: 'application/vnd.github.raw+json'}});
+  if (!r.ok) throw new Error(`GitHub ${r.status}`);
+  return new File([await r.blob()], ruta.split('/').pop(), {type: 'video/mp4'});
+}
+async function listarVideos() {
+  const c = cfg(), cont = $('videos');
+  if (!c.token) { cont.textContent = 'Rellena los ajustes para ver tus vídeos.'; return; }
+  try {
+    const items = (await gh(`/contents/renderizados?ref=${c.rama}`)).filter(f => f.name.endsWith('.mp4'))
+      .sort((a, b) => b.name.localeCompare(a.name));
+    if (!items.length) { cont.textContent = 'Todavía no hay vídeos.'; return; }
+    cont.innerHTML = '';
+    for (const f of items) {
+      const fila = document.createElement('div'); fila.className = 'vid';
+      const fecha = (f.name.match(/\d{4}-\d{2}-\d{2}/) || [f.name])[0];
+      fila.innerHTML = `<span>${fecha}<br><small style="color:var(--mut)">${(f.size / 1048576).toFixed(1)} MB</small></span>
+        <button class="comp">Compartir</button><button class="sec guar">Guardar</button>`;
+      const btnC = fila.querySelector('.comp'), btnG = fila.querySelector('.guar');
+      btnC.onclick = async () => {
+        btnC.textContent = '⏳';
+        try {
+          const file = await descargarVideo(f.path);
+          if (navigator.canShare && navigator.canShare({files: [file]})) await navigator.share({files: [file], title: `Vídeo ${fecha}`});
+          else alert('Este navegador no permite compartir archivos. Usa "Guardar".');
+        } catch (e) { if (e.name !== 'AbortError') alert('Error: ' + e.message); }
+        btnC.textContent = 'Compartir';
+      };
+      btnG.onclick = async () => {
+        btnG.textContent = '⏳';
+        try {
+          const file = await descargarVideo(f.path);
+          const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+        } catch (e) { alert('Error: ' + e.message); }
+        btnG.textContent = 'Guardar';
+      };
+      cont.appendChild(fila);
+    }
+  } catch (e) {
+    cont.textContent = e.message.includes('404') ? 'Todavía no hay vídeos.' : 'No se pudo cargar: ' + e.message;
+  }
+}
+$('recargar').onclick = listarVideos;
+listarVideos();
 
 $('elegir').onclick = () => $('selector').click();
 $('selector').onchange = (e) => { if (e.target.files.length) subir([...e.target.files]); };
